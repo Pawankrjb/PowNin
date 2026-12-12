@@ -1,3 +1,4 @@
+[![Download for macOS](https://img.shields.io/badge/Download_for_macOS-1.0.0-orange?style=for-the-badge&logo=apple)](https://github.com/Pawankrjb/PowNin/releases/download/v1.0.0/PowNin-1.0.0.dmg)
 <div align="center">
   <img src="Resources/Logo.png" alt="PowNin penguin" width="112">
   <h1>PowNin</h1>
