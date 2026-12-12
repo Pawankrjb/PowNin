@@ -1,4 +1,61 @@
-[![Download for macOS](https://img.shields.io/badge/Download_for_macOS-1.0.0-orange?style=for-the-badge&logo=apple)](https://github.com/Pawankrjb/PowNin/releases/download/v1.0.0/PowNin-1.0.0.dmg)
+## 📥 Download PowNin
+
+[![Download for macOS](https://img.shields.io/badge/Download_for_macOS-v1.0.0-orange?style=for-the-badge&logo=apple)](https://github.com/Pawankrjb/PowNin/releases/download/v1.0.0/PowNin-1.0.0.dmg)
+
+## 🚀 Installation Guide
+
+1. Download `PowNin-1.0.0.dmg`.
+2. Open the DMG file.
+3. Drag PowNin into the Applications folder.
+4. Launch PowNin.
+
+> [!IMPORTANT]
+> ### ⚠️ First-Time Opening on macOS
+>
+> PowNin is currently an independent project
+> without Apple notarization.
+>
+> macOS may display the following warning:
+>
+> **"Apple could not verify PowNin.app is free
+> of malware."**
+>
+> If you trust the source and have verified
+> your download, follow these steps:
+>
+> 1. Click **Done**.
+> 2. Open **System Settings**.
+> 3. Navigate to **Privacy & Security**.
+> 4. Scroll down to the **Security** section.
+> 5. Find **PowNin.app** and click **Open Anyway**.
+> 6. Authenticate using Touch ID or your password.
+> 7. Confirm **Open**.
+>
+> This is normally required only on the first launch.
+>
+> [Official Apple Installation Guidance](https://support.apple.com/en-in/102445)
+
+## 🔒 Privacy & Security
+
+- Local file scanning and analysis.
+- No mandatory account registration.
+- No automatic file deletion.
+- Recoverable cleanup through Smart Bin.
+- Optional GitHub update checks.
+- Source code available for inspection.
+
+> [!WARNING]
+> Always review selected files before cleaning.
+> Permanent deletion cannot be undone.
+> Keep a backup of important data.
+
+## 💻 System Requirements
+
+| Requirement | Supported |
+|-------------|-----------|
+| Operating System | macOS 14 Sonoma or later |
+| Processor | Apple Silicon (M1 and newer) |
+| Price | Free |
 <div align="center">
   <img src="Resources/Logo.png" alt="PowNin penguin" width="112">
   <h1>PowNin</h1>
