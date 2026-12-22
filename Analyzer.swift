@@ -262,13 +262,17 @@ func inspectDisk(
     finish?(scan.branches)
   }
 }
+enum AnalyzerView {
+  case folder, largest
+}
 final class DiskMap: ObservableObject {
   @Published var rows = [DiskCell]()
   @Published var large = [DiskCell]()
   @Published var root: URL? = nil
   @Published var busy = false
   @Published var partial = false
-  @Published var largest = false
+  @Published var view = AnalyzerView.folder
+  @Published var finderError = ""
   @Published var count = 0
   @Published var reused = 0
   func clearHistory() {
@@ -298,7 +302,9 @@ final class DiskMap: ObservableObject {
       busy = false
     }
   }
-  func open(_ url: URL, refresh: Bool = false) {
+  func open(
+    _ url: URL, refresh: Bool = false, view: AnalyzerView = .folder
+  ) {
     stop()
     cached = false
     reused = 0
@@ -309,7 +315,7 @@ final class DiskMap: ObservableObject {
     large = []
     busy = true
     partial = false
-    largest = false
+    self.view = view
     count = 0
     DispatchQueue.global(qos: .userInitiated).async {
       let old = refresh ? nil : MapIndex.load(url)
@@ -365,11 +371,19 @@ final class DiskMap: ObservableObject {
       NSWorkspace.shared.activateFileViewerSelecting([cell.id])
     }
   }
+  func refreshAfterMove(_ item: URL) {
+    guard let root else { return }
+    open(
+      item.path == root.path ? root.deletingLastPathComponent() : root, refresh: true,
+      view: view)
+  }
   func choose() {
     let panel = NSOpenPanel()
     panel.canChooseFiles = false
     panel.canChooseDirectories = true
-    if panel.runModal() == .OK, let url = panel.url { open(url) }
+    if panel.runModal() == .OK, let url = panel.url {
+      open(url)
+    }
   }
 }
 struct StorageMap: View {
@@ -380,7 +394,16 @@ struct StorageMap: View {
     Color(red: 0.65, green: 0.28, blue: 0.16), Color(red: 0.24, green: 0.4, blue: 0.42),
     Color(red: 0.36, green: 0.34, blue: 0.46),
   ]
-  var list: [DiskCell] { disk.largest ? disk.large : disk.rows }
+  var list: [DiskCell] { disk.view == .largest ? disk.large : disk.rows }
+  func navigate(_ url: URL) {
+    disk.open(url)
+  }
+  var scanSummary: String {
+    let status = disk.cached ? "Cached · Checking…  " : disk.busy ? "Sizing · ≥ " : ""
+    let size = fmt(disk.rows.reduce(Int64(0)) { $0 + $1.bytes })
+    return status + size + " · " + String(disk.count) + " files"
+      + (disk.partial ? " · Partial scan" : "")
+  }
   var trail: [URL] {
     var items = [URL]()
     var u = disk.root
@@ -389,6 +412,29 @@ struct StorageMap: View {
       u = v.path == "/" ? nil : v.deletingLastPathComponent()
     }
     return items
+  }
+  func finderButton(_ url: URL, directory: Bool) -> some View {
+    let title = directory ? "Open Folder in Finder" : "Show in Finder"
+    return Button {
+      if directory {
+        if !NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: url.path) {
+          disk.finderError = "Finder could not open " + url.path
+        }
+      } else {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+      }
+    } label: {
+      Label(title, systemImage: "folder")
+    }.help(title)
+  }
+  @ViewBuilder func actions(_ url: URL, directory: Bool) -> some View {
+    finderButton(url, directory: directory)
+    Menu {
+      Button("Move to Mac Trash…") { model.offer(url, fromAnalyzer: true, destination: .macTrash) }
+      Button("Move to Smart Bin…") { model.offer(url, fromAnalyzer: true) }
+    } label: {
+      Label("Move to Mac Trash or Smart Bin…", systemImage: "trash")
+    }.menuIndicator(.hidden).help("Move \(url.lastPathComponent) to Mac Trash or Smart Bin…")
   }
   func tiles(_ size: CGSize) -> some View {
     let cells = Array(list.prefix(18).filter { $0.bytes > 0 })
@@ -412,7 +458,7 @@ struct StorageMap: View {
             }
           }.frame(width: max(0, r.width - 4), height: max(0, r.height - 4)).clipped()
         }.buttonStyle(.plain).help(c.id.path + " · " + c.size).contextMenu {
-          Button("Move to Smart Bin…") { model.offer(c.id) }
+          actions(c.id, directory: c.directory)
         }.position(x: r.midX, y: r.midY)
       }
     }
@@ -420,15 +466,18 @@ struct StorageMap: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack {
-        Button("Whole Disk") { disk.open(URL(fileURLWithPath: "/")) }
-        Button("Home") { disk.open(home) }
-        Button("Select folder…") { disk.choose() }.buttonStyle(.borderedProminent)
+        Button("Whole Disk") { navigate(URL(fileURLWithPath: "/")) }
+        Button("Home") { navigate(home) }
+        Button("Select folder…") { disk.choose() }.buttonStyle(
+          .borderedProminent)
         Spacer()
         if disk.busy {
           ProgressView().controlSize(.small)
           Button("Stop") { disk.stop() }
         } else if let root = disk.root {
-          Button("Rescan") { disk.open(root, refresh: true) }
+          Button("Rescan") {
+            disk.open(root, refresh: true, view: disk.view)
+          }
           Button {
             disk.clearHistory()
           } label: {
@@ -439,64 +488,64 @@ struct StorageMap: View {
       if let root = disk.root {
         HStack {
           Button {
-            disk.open(root.deletingLastPathComponent())
+            navigate(root.deletingLastPathComponent())
           } label: {
             Image(systemName: "chevron.left")
           }.disabled(root.path == "/")
           ScrollView(.horizontal, showsIndicators: false) {
             HStack {
               ForEach(trail.reversed(), id: \.self) { u in
-                Button(u.path == "/" ? "Disk" : u.lastPathComponent) { disk.open(u) }.buttonStyle(
+                Button(u.path == "/" ? "Disk" : u.lastPathComponent) { navigate(u) }.buttonStyle(
                   .plain)
                 if u.path != "/" { Image(systemName: "chevron.left").foregroundStyle(.secondary) }
               }
             }
           }
+          finderButton(root, directory: true).labelStyle(.iconOnly)
         }
-        Text(
-          (disk.cached ? "Cached · Checking…  " : disk.busy ? "Sizing · ≥ " : "")
-            + fmt(disk.rows.reduce(Int64(0)) { $0 + $1.bytes })
-            + " · "
-            + String(disk.count) + " files" + (disk.partial ? " · Partial scan" : "")
-        ).font(.headline)
+        Picker("Show", selection: $disk.view) {
+          Text("This Folder").tag(AnalyzerView.folder)
+          Text("Largest Files").tag(AnalyzerView.largest)
+        }.labelsHidden().pickerStyle(.segmented)
+        Text(scanSummary).font(.headline)
         if disk.reused > 0 {
           Text("Reused " + String(disk.reused) + " unchanged folders · Rescan for a full check")
             .font(.caption).foregroundStyle(.secondary)
         }
         HStack(spacing: 14) {
           VStack {
-            Picker("", selection: $disk.largest) {
-              Text("This Folder").tag(false)
-              Text("Largest Files").tag(true)
-            }.labelsHidden().pickerStyle(.segmented)
             ScrollView {
               LazyVStack(spacing: 6) {
                 ForEach(list) { c in
-                  Button {
-                    disk.visit(c)
-                  } label: {
-                    HStack {
-                      Image(systemName: c.directory ? "folder" : "doc").foregroundStyle(
-                        Color.accentColor)
-                      VStack(alignment: .leading) {
-                        Text(c.name).lineLimit(1).truncationMode(.middle)
-                        Text(c.size).font(.caption).foregroundStyle(.secondary)
-                      }
-                      Spacer()
-                      Image(systemName: c.directory ? "chevron.right" : "arrow.up.right").font(
-                        .caption)
-                    }.padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                  }.buttonStyle(.plain).help(c.id.path).contextMenu {
-                    Button("Move to Smart Bin…") { model.offer(c.id) }
-                  }
+                  HStack(spacing: 8) {
+                    Button {
+                      disk.visit(c)
+                    } label: {
+                      HStack {
+                        Image(systemName: c.directory ? "folder" : "doc").foregroundStyle(
+                          Color.accentColor)
+                        VStack(alignment: .leading) {
+                          Text(c.name).lineLimit(1).truncationMode(.middle)
+                          Text(c.size).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: c.directory ? "chevron.right" : "arrow.up.right").font(
+                          .caption)
+                      }.contentShape(Rectangle())
+                    }.buttonStyle(.plain).help(c.id.path)
+                    actions(c.id, directory: c.directory).labelStyle(.iconOnly)
+                  }.padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                    .contextMenu {
+                      actions(c.id, directory: c.directory)
+                    }
                 }
               }
             }
-          }.frame(width: 205)
+          }.frame(width: 265)
           GeometryReader { geo in tiles(geo.size) }
         }
         Text(
-          "Map shows up to 18 largest entries. Click a folder to explore or a file to reveal in Finder. Accessible sizes only."
+          "Click a folder to explore. Use the Finder or trash button beside an item, or right-click a map tile for both actions."
         ).font(.caption).foregroundStyle(.secondary)
       } else {
         Spacer()
@@ -509,6 +558,16 @@ struct StorageMap: View {
         Spacer()
       }
     }.onDisappear { disk.stop() }
+      .alert(
+        "Open in Finder",
+        isPresented: Binding(
+          get: { !disk.finderError.isEmpty }, set: { if !$0 { disk.finderError = "" } }
+        )
+      ) {
+        Button("OK") {}
+      } message: {
+        Text(disk.finderError)
+      }
   }
 }
 func mapTests(_ root: URL) {

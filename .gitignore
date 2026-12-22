@@ -1,0 +1,4 @@
+*.dmg
+*.app/
+*.apk
+.DS_Store

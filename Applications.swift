@@ -234,22 +234,215 @@ final class Catalog: ObservableObject {
       reload()
     }
   }
-  func uninstall(_ item: Installed, model: Model) {
+  func uninstall(_ item: Installed, files: [AppFile], model: Model) {
     pending = nil
     guard canRemove(item, model.excluded, openApps()) else {
       message = "App is open, protected or changed. Quit it and refresh."
       return
     }
     do {
-      try Vault.standard.store(item.id, item.bytes, model.excluded)
+      guard files.isEmpty || uniqueAppData(item, among: items) else {
+        throw BinFailure("App data may be shared. Refresh the app list.")
+      }
+      let failed = try storeUninstall(item, files: files, excluded: model.excluded, vault: .standard)
       items.removeAll { $0.id == item.id }
-      message = "Moved \(item.name) to Smart Bin. Restore it from Smart Bin."
-      model.history = Array(
-        ([Date().formatted() + " · App moved to Smart Bin\n" + item.path] + model.history).prefix(
-          50))
+      message = "Moved \(item.name) and \(files.count - failed.count) related items to Smart Bin."
+      if let first = failed.first {
+        message += " \(failed.count) left in place. " + first
+      }
+      model.history = Array(([Date().formatted() + " · " + message + "\n" + item.path]
+        + model.history).prefix(50))
     } catch { message = "Could not move \(item.name) to Smart Bin. " + error.localizedDescription }
   }
 }
+
+func storeUninstall(_ item: Installed, files: [AppFile], excluded: [String], vault: Vault) throws -> [String] {
+  for file in files { try file.validate(excluded) }
+  try vault.store(item.id, item.bytes, excluded)
+  var failed = [String]()
+  for file in files {
+    do {
+      try vault.store(file.id, file.bytes, excluded, expected: file.stamp)
+    } catch { failed.append(file.id.path + " · " + error.localizedDescription) }
+  }
+  return failed
+}
+
+struct AppFile: Identifiable {
+  let id: URL
+  let category: String
+  let stamp: FileStamp
+  let bytes: Int64
+
+  func validate(_ excluded: [String]) throws {
+    guard id.resolvingSymlinksInPath().path == id.path,
+      !blocked(id, excluded + [Vault.standard.root.path]), try FileStamp(id) == stamp
+    else { throw BinFailure("Changed or protected item. Review again. " + id.path) }
+  }
+}
+
+// Use known product paths for apps that store data outside their bundle ID.
+private let productPaths = [
+  "com.spotify.client": "Spotify", "com.microsoft.VSCode": "Code",
+  "com.google.Chrome": "Google/Chrome", "com.microsoft.edgemac": "Microsoft Edge",
+  "com.brave.Browser": "BraveSoftware/Brave-Browser", "com.openai.codex": "Codex",
+  "com.anthropic.claudefordesktop": "Claude", "com.todesktop.230313mzl4w4u92": "Cursor",
+  "com.hnc.Discord": "discord", "com.tinyspeck.slackmacgap": "Slack",
+  "notion.id": "Notion", "com.microsoft.azuredatastudio": "azuredatastudio",
+]
+
+func uniqueAppData(_ app: Installed, among apps: [Installed]) -> Bool {
+  let key = app.identifier.lowercased()
+  return !key.hasPrefix("com.apple.") && key != "in.sunnykishan.pownin"
+    && key.range(of: #"^[a-z0-9-]+(?:\.[a-z0-9-]+)+\z"#, options: .regularExpression) != nil
+    && !apps.contains { $0.path != app.path && $0.identifier.lowercased() == key }
+}
+
+func appFiles(_ identifier: String, excluded: [String], library: URL, stop: Progress)
+  -> (files: [AppFile], skipped: Int)
+{
+  var paths = [
+    ("Caches", identifier), ("Logs", identifier), ("Application Support", identifier),
+    ("Preferences", identifier + ".plist"), ("Saved Application State", identifier + ".savedState"),
+    ("HTTPStorages", identifier), ("HTTPStorages", identifier + ".binarycookies"),
+    ("Cookies", identifier + ".binarycookies"), ("WebKit", identifier),
+    ("Application Scripts", identifier), ("Containers", identifier),
+  ]
+  if let product = productPaths[identifier] {
+    for category in ["Caches", "Logs", "Application Support"] {
+      paths.append((category, product))
+    }
+  }
+  var files = [AppFile]()
+  var skipped = 0
+  for (category, leaf) in paths {
+    if stop.isCancelled { break }
+    let directory = category != "Preferences" && !leaf.hasSuffix(".binarycookies")
+    let url = library.appendingPathComponent(category + "/" + leaf, isDirectory: directory)
+    var info = stat()
+    if lstat(url.path, &info) != 0 {
+      if errno != ENOENT { skipped += 1 }
+      continue
+    }
+    guard let stamp = try? FileStamp(url), url.resolvingSymlinksInPath().path == url.path,
+      !blocked(url, excluded + [Vault.standard.root.path]),
+      stamp.directory == directory
+    else { skipped += 1; continue }
+    let bytes: Int64
+    if stamp.directory {
+      let area = measure(category, url, [], stop) { _ in }
+      guard !area.partial else { skipped += 1; continue }
+      bytes = area.size
+    } else {
+      bytes = info.st_blocks * 512
+    }
+    files.append(AppFile(id: url, category: category, stamp: stamp, bytes: bytes))
+  }
+  return (files.sorted { $0.bytes > $1.bytes }, skipped)
+}
+
+final class UninstallScan: ObservableObject {
+  @Published var files = [AppFile]()
+  @Published var selected = Set<URL>()
+  @Published var bytes: Int64?
+  @Published var scanning = true
+  @Published var notice = ""
+  let stop = Progress(totalUnitCount: 1)
+
+  func scan(_ app: Installed, catalog: Catalog, model: Model) {
+    let unique = uniqueAppData(app, among: catalog.items)
+    let excluded = model.excluded
+    let token = stop
+    let item = app
+    DispatchQueue.global(qos: .userInitiated).async {
+      let result = unique
+        ? appFiles(item.identifier, excluded: excluded, library: home.appendingPathComponent("Library"), stop: token)
+        : (files: [AppFile](), skipped: 0)
+      let size = item.bytes ?? (token.isCancelled ? nil : bundleBytes(item.id))
+      DispatchQueue.main.async { [self] in
+        guard !token.isCancelled else { return }
+        files = result.files
+        bytes = size
+        if !unique {
+          notice = "Shared or unverified app identifier. Only the app can be moved."
+        } else if result.skipped > 0 {
+          notice = "Skipped \(result.skipped) protected, linked or unreadable locations."
+        } else if files.isEmpty {
+          notice = "No matching files found in your Library."
+        }
+        scanning = false
+      }
+    }
+  }
+
+}
+
+struct UninstallReview: View {
+  let app: Installed
+  @ObservedObject var catalog: Catalog
+  @ObservedObject var model: Model
+  @StateObject private var review = UninstallScan()
+  var body: some View {
+    let picked = review.files.filter { review.selected.contains($0.id) }
+    let total = picked.reduce(review.bytes ?? 0) { $0 + $1.bytes }
+    return VStack(alignment: .leading, spacing: 12) {
+      HStack {
+        FileBadge(url: app.id, bundle: "")
+        VStack(alignment: .leading) {
+          Text("Complete Uninstall · " + app.name).font(.title2.bold()).lineLimit(1)
+          Text("Version " + (app.version.isEmpty ? "unknown" : app.version)
+            + " · Last used " + (catalog.used(app)?.formatted() ?? "Unknown")).font(.caption)
+        }
+        Spacer()
+        Text(review.bytes.map(fmt) ?? (review.scanning ? "Measuring…" : "Size unknown"))
+      }
+      Text(app.path).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+      Divider()
+      HStack {
+        Text("Related files").font(.headline)
+        Spacer()
+        Button("Select All") { review.selected = Set(review.files.map(\.id)) }.disabled(review.files.isEmpty)
+        Button("App Only") { review.selected.removeAll() }.disabled(review.selected.isEmpty)
+      }
+      Text("Check each path. App data can include local documents, profiles and unsynced work. Shared group folders are excluded.").font(.callout)
+      if review.scanning {
+        ProgressView("Checking your Library…").controlSize(.small)
+      }
+      if !review.notice.isEmpty { Text(review.notice).foregroundStyle(.secondary) }
+      List(review.files) { file in
+        HStack {
+          Toggle(isOn: Binding(
+            get: { review.selected.contains(file.id) },
+            set: { if $0 { review.selected.insert(file.id) } else { review.selected.remove(file.id) } }
+          )) {
+            VStack(alignment: .leading) {
+              Text(file.category).bold()
+              Text(file.id.path).font(.caption).lineLimit(1).truncationMode(.middle)
+                .help(file.id.path)
+            }
+          }.toggleStyle(.checkbox)
+          Spacer()
+          Text(fmt(file.bytes)).monospacedDigit()
+          Panel(m: model).reveal(file.id)
+        }.padding(.vertical, 3)
+      }
+      Text("Restore items individually in Smart Bin. Space is freed after permanent deletion.")
+        .font(.caption).foregroundStyle(.secondary)
+      HStack {
+        Button("Cancel") { catalog.pending = nil }.keyboardShortcut(.cancelAction)
+        Spacer()
+        Text("App + \(picked.count) items · " + (review.bytes == nil ? "≥ " : "") + fmt(total)).bold()
+        Button("Move to Smart Bin", role: .destructive) {
+          var item = app
+          item.bytes = review.bytes
+          catalog.uninstall(item, files: picked, model: model)
+        }.disabled(review.scanning || app.restriction(model.excluded, open: catalog.opened) != nil)
+      }
+    }.padding(22).frame(width: 630, height: 510)
+      .onAppear { review.scan(app, catalog: catalog, model: model) }.onDisappear { review.stop.cancel() }
+  }
+}
+
 struct AppsPage: View {
   @ObservedObject var catalog: Catalog
   @ObservedObject var model: Model
@@ -302,7 +495,7 @@ struct AppsPage: View {
         Button("Refresh") { catalog.reload() }.disabled(catalog.busy)
       }
       Text(
-        "App bundles only. Documents, settings and caches stay on your Mac. System apps and extra locations are view only."
+        "Choose Uninstall to review related files for a complete uninstall. System apps and extra locations are view only."
       ).foregroundStyle(.secondary)
       TextField("Search apps by name, path or bundle ID", text: $catalog.query).textFieldStyle(
         .roundedBorder)
@@ -341,26 +534,7 @@ struct AppsPage: View {
       catalog.refreshOpen()
     }
     .sheet(item: $catalog.pending) { app in
-      VStack(alignment: .leading, spacing: 16) {
-        HStack {
-          FileBadge(url: app.id, bundle: "")
-          Text("Uninstall " + app.name + "?").font(.title2.bold())
-        }
-        Text("Last recorded use · " + (catalog.used(app)?.formatted() ?? "Unknown"))
-        Text(app.path).textSelection(.enabled)
-        Text(
-          "Version " + (app.version.isEmpty ? "unknown" : app.version) + " · "
-            + (app.bytes.map(fmt) ?? "Size pending"))
-        Text(
-          "Only this app bundle will move to Smart Bin. Files inside the bundle move with it. Your separate documents and preferences stay in place."
-        )
-        HStack {
-          Button("Cancel") { catalog.pending = nil }.keyboardShortcut(.cancelAction)
-          Spacer()
-          Button("Move to Smart Bin", role: .destructive) { catalog.uninstall(app, model: model) }
-            .disabled(app.restriction(model.excluded, open: catalog.opened) != nil)
-        }
-      }.padding(24).frame(width: 500)
+      UninstallReview(app: app, catalog: catalog, model: model)
     }
   }
 }
@@ -400,7 +574,58 @@ extension Item {
     return 3
   }
 }
+func testUninstall() throws {
+  let root = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+  let library = root.appendingPathComponent("Library")
+  let vault = Vault(root: root.appendingPathComponent("Bin"))
+  defer { try? fm.removeItem(at: root) }
+  let key = "com.spotify.client"
+  let app = Installed(id: root.appendingPathComponent("Spotify.app"), name: "Spotify",
+    identifier: key, version: "1", number: 0, device: 0)
+  let other = Installed(id: root.appendingPathComponent("Copy.app"), name: "Copy",
+    identifier: key, version: "1", number: 0, device: 0)
+  assert(uniqueAppData(app, among: [app]))
+  assert(!uniqueAppData(app, among: [app, other]))
+  func fixture(_ path: String) throws -> URL {
+    let url = library.appendingPathComponent(path)
+    try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(repeating: 42, count: 8192).write(to: url)
+    return url
+  }
+  let cache = try fixture("Caches/" + key + "/data")
+  let prefs = try fixture("Preferences/" + key + ".plist")
+  let support = try fixture("Application Support/Spotify/db")
+  let protected = try fixture("Logs/" + key + "/keep")
+  let shared = try fixture("Group Containers/" + key + "/shared")
+  let similar = try fixture("Caches/" + key + ".helper/data")
+  let link = library.appendingPathComponent("Caches/Spotify")
+  try fm.createSymbolicLink(at: link, withDestinationURL: shared.deletingLastPathComponent())
+  let result = appFiles(key, excluded: [protected.path], library: library, stop: Progress(totalUnitCount: 1))
+  assert(result.skipped == 2)
+  assert(Set(result.files.map(\.category)) == ["Caches", "Preferences", "Application Support"])
+  assert(result.files.reduce(Int64(0)) { $0 + $1.bytes } > 0)
+  let selection = result.files.filter { $0.category != "Preferences" }
+  try fm.createDirectory(at: app.id, withIntermediateDirectories: true)
+  let failed = try storeUninstall(app, files: selection, excluded: [protected.path], vault: vault)
+  assert(failed.isEmpty)
+  let records = try vault.list()
+  assert(records.count == 3)
+  assert([prefs, protected, shared, similar].allSatisfy { fm.fileExists(atPath: $0.path) })
+  assert([cache, support, app.id].allSatisfy { !fm.fileExists(atPath: $0.path) })
+  for record in records { try vault.finish(record, restore: true, excluded: []) }
+  assert([cache, support, app.id].allSatisfy { fm.fileExists(atPath: $0.path) })
+  try fm.moveItem(at: prefs, to: root.appendingPathComponent("old.plist"))
+  _ = try fixture("Preferences/" + key + ".plist")
+  assert((try? storeUninstall(app, files: result.files, excluded: [], vault: vault)) == nil)
+  assert(fm.fileExists(atPath: app.path))
+  let refreshed = appFiles(key, excluded: [protected.path], library: library, stop: Progress(totalUnitCount: 1))
+  let complete = try storeUninstall(app, files: refreshed.files, excluded: [], vault: vault)
+  assert(complete.isEmpty && !fm.fileExists(atPath: prefs.path))
+  print("Complete uninstall, selective removal, protected paths, changed files and restore passed")
+}
+
 func testCatalog() {
+  try! testUninstall()
   let known = installedApps()
   print("Installed bundles", known.count)
   assert(Set(known.map { $0.path }).count == known.count)

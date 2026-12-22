@@ -122,21 +122,82 @@ struct Vault {
 struct ManualMove: Identifiable {
   let id: URL
   let stamp: FileStamp
+  let fromAnalyzer: Bool
+  let destination: MoveDestination
+}
+enum MoveDestination: String {
+  case smartBin = "Move to Smart Bin"
+  case macTrash = "Move to Mac Trash"
+
+  func allowsSharedPath(_ path: String) -> Bool {
+    self == .macTrash && (path.hasPrefix("/Applications/") || path.hasPrefix("/Library/"))
+  }
+}
+private let standardHomeFolders: Set<String> = [
+  "applications", "desktop", "documents", "downloads", "library", "movies", "music", "pictures",
+  "public", "sites",
+]
+func personalStamp(
+  _ u: URL, _ excluded: [String], homeFolder: URL = home, fromAnalyzer: Bool = false,
+  destination: MoveDestination = .smartBin
+) throws -> FileStamp {
+  let path = u.path
+  guard !blocked(u, excluded) else {
+    throw BinFailure("This item is protected or contains a protected folder.")
+  }
+  let inHome = path.hasPrefix(homeFolder.path + "/")
+  guard inHome || destination.allowsSharedPath(path) else {
+    throw BinFailure(
+      destination == .macTrash
+        ? "Choose an item inside your home folder, /Applications or /Library."
+        : "Choose a personal item inside your home folder.")
+  }
+  guard u.resolvingSymlinksInPath().path == path else {
+    throw BinFailure("This path goes through a link. Open its original location in Finder.")
+  }
+  let parts = path.dropFirst(inHome ? homeFolder.path.count + 1 : 1).split(separator: "/")
+  let top = parts.first?.lowercased() ?? ""
+  if inHome, parts.count == 1, standardHomeFolders.contains(top) {
+    throw BinFailure(
+      "PowNin keeps the \(u.lastPathComponent) folder in place. Open it in Storage Analyzer and use the trash button beside the item you want to remove."
+    )
+  }
+  if blocked(u, [Vault.standard.root.path, homeFolder.appendingPathComponent(".Trash").path]) {
+    throw BinFailure("This location is used by Smart Bin or macOS Trash.")
+  }
+  let extensions = parts.map { ($0.description as NSString).pathExtension.lowercased() }
+  if destination == .macTrash {
+    if extensions.contains("app") {
+      guard extensions.last == "app", let app = Installed.read(u) else {
+        throw BinFailure("Select the whole app in Applications to remove it.")
+      }
+      if let reason = app.restriction(excluded, open: openApps()) {
+        throw BinFailure("This app cannot be moved to Trash. " + reason)
+      }
+    }
+    return try FileStamp(u)
+  }
+  guard !extensions.contains("app") else {
+    throw BinFailure("Use the Applications page to review apps for removal.")
+  }
+  guard
+    !extensions.contains(where: {
+      ["photoslibrary", "photolibrary", "raw", "qcow2", "bundle", "framework"].contains($0)
+    })
+  else {
+    throw BinFailure(
+      "PowNin excludes photo libraries, disk images and software bundles from manual cleanup.")
+  }
+  if !fromAnalyzer
+    && (top == "library" || top == "applications" || parts.contains(where: { $0.hasPrefix(".") }))
+  {
+    throw BinFailure(
+      "Open this location in Storage Analyzer to review and move the individual item.")
+  }
+  return try FileStamp(u)
 }
 func personalItem(_ u: URL, _ excluded: [String]) -> Bool {
-  let path = u.path
-  guard path.hasPrefix(home.path + "/"), u.resolvingSymlinksInPath().path == path,
-    !blocked(u, excluded), !path.hasPrefix(home.path + "/Library/")
-  else { return false }
-  let parts = String(path.dropFirst(home.path.count + 1)).split(separator: "/")
-  guard parts.count >= 2, parts.first != "Library", parts.first != "Applications",
-    !parts.contains(where: {
-      $0.hasPrefix(".")
-        || ["app", "photoslibrary", "photolibrary", "raw", "qcow2", "bundle", "framework"].contains(
-          ($0.description as NSString).pathExtension.lowercased())
-    })
-  else { return false }
-  return (try? FileStamp(u)) != nil
+  (try? personalStamp(u, excluded)) != nil
 }
 final class SmartBin: ObservableObject {
   @Published var rows = [BinRecord]()
@@ -228,25 +289,39 @@ extension Model {
     p.prompt = "Review"
     if p.runModal() == .OK, let u = p.url { offer(u) }
   }
-  func offer(_ u: URL) {
-    guard personalItem(u, excluded), let stamp = try? FileStamp(u) else {
-      binNotice =
-        "Choose an unprotected file or subfolder inside your home folder. Use Applications for apps."
-      return
+  func offer(_ u: URL, fromAnalyzer: Bool = false, destination: MoveDestination = .smartBin) {
+    do {
+      let stamp = try personalStamp(
+        u, excluded, fromAnalyzer: fromAnalyzer, destination: destination)
+      manual = ManualMove(id: u, stamp: stamp, fromAnalyzer: fromAnalyzer, destination: destination)
+    } catch {
+      binNotice = error.localizedDescription
     }
-    manual = ManualMove(id: u, stamp: stamp)
   }
   func movePersonal(_ item: ManualMove) {
     do {
-      guard personalItem(item.id, excluded) else {
-        throw BinFailure("Item unavailable or protected.")
+      guard
+        try personalStamp(
+          item.id, excluded, fromAnalyzer: item.fromAnalyzer, destination: item.destination)
+          == item.stamp
+      else {
+        throw BinFailure("The item changed. Review it again before moving it.")
       }
-      try Vault.standard.store(
-        item.id, bundleBytesForBin(item.id, item.stamp), excluded, expected: item.stamp)
+      switch item.destination {
+      case .smartBin:
+        try Vault.standard.store(
+          item.id, bundleBytesForBin(item.id, item.stamp), excluded, expected: item.stamp)
+        bin.message = "Moved " + item.id.lastPathComponent + " to Smart Bin."
+        bin.reload()
+      case .macTrash:
+        try fm.trashItem(at: item.id, resultingItemURL: nil)
+      }
       rows.removeAll { $0.id.path == item.id.path || $0.id.path.hasPrefix(item.id.path + "/") }
-      bin.message = "Moved " + item.id.lastPathComponent + " to Smart Bin."
-      bin.reload()
-      go(10)
+      if page == 2 {
+        diskMap.refreshAfterMove(item.id)
+      } else {
+        go(10)
+      }
     } catch { binNotice = error.localizedDescription }
   }
 }
@@ -356,6 +431,46 @@ func testSmartBin() throws {
   let b = two.appendingPathComponent("same")
   try Data([1]).write(to: a)
   try Data([2]).write(to: b)
+  let stamp = try personalStamp(one, [], homeFolder: root)
+  try v.store(one, nil, [], expected: stamp)
+  let movedFolder = try v.list()[0]
+  try v.finish(movedFolder, restore: true, excluded: [])
+  assert((try? Data(contentsOf: a)) == Data([1]))
+  assert((try? personalStamp(one, [a.path], homeFolder: root)) == nil)
+  let downloads = root.appendingPathComponent("Downloads", isDirectory: true)
+  try fm.createDirectory(at: downloads, withIntermediateDirectories: false)
+  let project = downloads.appendingPathComponent("old-project", isDirectory: true)
+  try fm.createDirectory(at: project, withIntermediateDirectories: false)
+  assert((try? personalStamp(downloads, [], homeFolder: root)) == nil)
+  assert((try? personalStamp(project, [], homeFolder: root))?.directory == true)
+  for relative in ["Library/Caches/sample", "Applications/old-project", ".workspace/node_modules"] {
+    let folder = root.appendingPathComponent(relative, isDirectory: true)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    let stamp = try personalStamp(folder, [], homeFolder: root, fromAnalyzer: true)
+    let trashStamp = try personalStamp(
+      folder, [], homeFolder: root, fromAnalyzer: true, destination: .macTrash)
+    assert(trashStamp == stamp)
+    assert((try? personalStamp(folder, [folder.path], homeFolder: root, fromAnalyzer: true)) == nil)
+    try v.store(folder, nil, [], expected: stamp)
+    let stored = try v.list()[0]
+    try v.finish(stored, restore: true, excluded: [])
+    assert((try? FileStamp(folder)) == stamp)
+  }
+  for relative in ["Library", "Applications", ".Trash/test", "Applications/Test.app/Contents"] {
+    let folder = root.appendingPathComponent(relative, isDirectory: true)
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+    assert((try? personalStamp(folder, [], homeFolder: root, fromAnalyzer: true)) == nil)
+    assert(
+      (try? personalStamp(folder, [], homeFolder: root, fromAnalyzer: true, destination: .macTrash))
+        == nil)
+  }
+  for path in ["/Applications/Old Project", "/Library/Application Support/Old Project"] {
+    assert(MoveDestination.macTrash.allowsSharedPath(path))
+    assert(!MoveDestination.smartBin.allowsSharedPath(path))
+  }
+  for path in ["/Applications", "/Library", "/LibraryBackup/project", "/System/Library/project"] {
+    assert(!MoveDestination.macTrash.allowsSharedPath(path))
+  }
   let app = root.appendingPathComponent("Demo.app", isDirectory: true)
   try fm.createDirectory(at: app, withIntermediateDirectories: false)
   try v.store(app, nil, [])

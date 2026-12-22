@@ -836,7 +836,7 @@ struct Panel: View {
       HStack {
         Button("Cancel") { m.confirm = false }.keyboardShortcut(.cancelAction)
         Spacer()
-        Text("\(m.selected.count) selected")
+        Text("\(m.selected.count) selected · " + fmt(m.selected.reduce(Int64(0)) { $0 + $1.size })).bold()
         if m.page == 9 && m.deep.level == 2 {
           Button("Delete forever…", role: .destructive) { m.erasePrompt = true }
             .disabled(
@@ -1004,7 +1004,7 @@ struct Panel: View {
               }
             }
             if m.busy {
-              ProgressView(m.note == "Rechecking selection…" ? m.note : "Inspecting files…")
+              ProgressView(page == 9 || m.note == "Rechecking selection…" ? m.note : "Inspecting files…")
             }
             if page == 1 {
               caches
@@ -1055,12 +1055,12 @@ struct Panel: View {
     ).navigationTitle("PowNin")
       .sheet(isPresented: $m.confirm) { reviewSheet }
       .alert(
-        "Move to Smart Bin?",
+        (m.manual?.destination.rawValue ?? "Move item") + "?",
         isPresented: Binding(get: { m.manual != nil }, set: { if !$0 { m.manual = nil } }),
         presenting: m.manual
       ) { item in
         Button("Cancel", role: .cancel) {}
-        Button("Move to Smart Bin", role: .destructive) { m.movePersonal(item) }
+        Button(item.destination.rawValue, role: .destructive) { m.movePersonal(item) }
       } message: { item in
         Text(
           item.id.path
@@ -1068,7 +1068,7 @@ struct Panel: View {
         )
       }
       .alert(
-        "Smart Bin",
+        "Couldn’t Move Item",
         isPresented: Binding(get: { !m.binNotice.isEmpty }, set: { if !$0 { m.binNotice = "" } })
       ) {
         Button("OK") {}
@@ -1149,6 +1149,7 @@ struct Panel: View {
       testCatalog()
       deepTests(folder)
       mapTests(folder)
+      try! testOldDependencies()
       incrementalTests()
       checks(folder)
       model.meter.update()

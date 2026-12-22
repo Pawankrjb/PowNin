@@ -103,7 +103,7 @@
 
 ## More tools
 
-- **Applications** — Sort by size or last use. Uninstall moves the app bundle to Smart Bin and leaves separate documents and settings in place.
+- **Applications** — Sort by size or last use. Choose **Uninstall** to review matching files in your Library. The app alone is selected by default. Select individual items or **Select All** to include caches, logs, preferences and stored app data. Check paths for local documents and unsynced work before moving them. PowNin uses bundle IDs and known product folders, so custom locations may remain. Shared group folders and protected paths are excluded. Restore individual items in Smart Bin or delete them permanently to free space.
 - **File Manager** — Find duplicates, large files, old installers and broken links.
 - **Developer Tools** — Inspect Xcode builds, project folders and Docker’s actual disk usage.
 - **Status** — Check CPU, memory, disk space, network activity and battery health.

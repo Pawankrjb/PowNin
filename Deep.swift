@@ -205,6 +205,7 @@ func measure(
   return result(partial)
 }
 final class DeepModel: ObservableObject {
+  @Published var showingDependencies = false
   @Published var level = 1
   @Published var steps = 1
   @Published var expanded = Set<Int>()
@@ -362,6 +363,199 @@ func deepCandidates(_ excluded: [String], _ stop: Progress? = nil) -> [Item] {
     $0.size > $1.size
   }
 }
+final class DependencyScan: ObservableObject {
+  @Published var root: URL?
+  @Published var busy = false
+  @Published var partial = false
+  private var token = Progress(totalUnitCount: 1)
+  @Published var dependencies = [DependencyFolder]()
+  @Published var selectedDependencies = Set<URL>()
+  @Published var pendingDependencies: [DependencyFolder]?
+  @Published var dependencyFailures = [URL: String]()
+  @Published var dependencyReport = ""
+  @Published var dependencyAge = DependencyAge.threeMonths
+  private func resetDependencies() {
+    dependencies = []
+    selectedDependencies = []
+    pendingDependencies = nil
+    dependencyFailures = [:]
+    dependencyReport = ""
+  }
+
+  func moveSelectedDependencies(_ folders: [DependencyFolder], model: Model) {
+    guard !busy, !model.busy, !folders.isEmpty else { return }
+    model.note = "Moving selected folders to Mac Trash…"
+    model.busy = true
+    let exclusions = model.excluded
+    DispatchQueue.global(qos: .userInitiated).async {
+      let result = trashDependencies(folders, excluding: exclusions)
+      DispatchQueue.main.async {
+        if let root = self.root, result.moved.contains(root) {
+          self.open(root.deletingLastPathComponent(), excluding: exclusions)
+        } else {
+          self.dependencies.removeAll { result.moved.contains($0.id) }
+          self.selectedDependencies.subtract(result.moved)
+        }
+        self.dependencyFailures = result.failures
+        self.dependencyReport =
+          "Moved \(result.moved.count) of \(folders.count) folders to Mac Trash."
+        model.note = self.dependencyReport
+        model.busy = false
+      }
+    }
+  }
+  func stop() {
+    token.cancel()
+    busy = false
+  }
+  func open(_ url: URL, excluding: [String]) {
+    stop()
+    resetDependencies()
+    root = url
+    busy = true
+    partial = false
+    let flag = Progress(totalUnitCount: 1)
+    token = flag
+    let cutoff = dependencyAge.cutoff()
+    DispatchQueue.global(qos: .userInitiated).async {
+      let partial = findOldDependencies(
+        in: url, modifiedThrough: cutoff, excluding: excluding, stop: flag
+      ) { folder in
+        DispatchQueue.main.async {
+          if !flag.isCancelled { self.dependencies.append(folder) }
+        }
+      }
+      DispatchQueue.main.async {
+        guard !flag.isCancelled else { return }
+        self.dependencies.sort { $0.area.size > $1.area.size }
+        self.partial = partial
+        self.busy = false
+      }
+    }
+  }
+}
+
+func dependencySize(_ folders: [DependencyFolder]) -> String {
+  let bytes = folders.reduce(Int64(0)) { $0 + $1.area.size }
+  return (folders.contains { $0.area.partial } ? "≥ " : "") + fmt(bytes)
+}
+
+struct DependencyCleanup: View {
+  @ObservedObject var model: Model
+  @StateObject private var disk = DependencyScan()
+  @Binding var showing: Bool
+  var selected: [DependencyFolder] {
+    disk.dependencies.filter { disk.selectedDependencies.contains($0.id) }
+  }
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack {
+        Button("Back to Deep Clean") { showing = false }
+        Spacer()
+        Button("Scan Home") { disk.open(home, excluding: model.excluded) }
+        Button("Choose folder…") {
+          let panel = NSOpenPanel()
+          panel.canChooseFiles = false
+          panel.canChooseDirectories = true
+          if panel.runModal() == .OK, let url = panel.url {
+            disk.open(url, excluding: model.excluded)
+          }
+        }
+        if disk.busy {
+          Button("Stop") { disk.stop(); disk.partial = true }
+        } else if let root = disk.root {
+          Button("Rescan") { disk.open(root, excluding: model.excluded) }
+        }
+      }
+      Text("Old node_modules").font(.title2.bold())
+      if let root = disk.root {
+        Text(root.path).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+      }
+      dependencyResults
+    }.disabled(model.busy).onDisappear { disk.stop() }
+  }
+  @ViewBuilder var dependencyResults: some View {
+    Picker("Last modified at least", selection: $disk.dependencyAge) {
+      ForEach(DependencyAge.allCases, id: \.self) { age in
+        Text(age.rawValue).tag(age)
+      }
+    }.pickerStyle(.menu)
+      .onChange(of: disk.dependencyAge) { _, _ in
+        if let root = disk.root {
+          disk.open(root, excluding: model.excluded)
+        }
+      }
+    Text("Active projects can still use older dependencies.").font(.callout)
+    let picked = selected
+    HStack {
+      Text(
+        (disk.busy ? "Searching… · " : "") + String(disk.dependencies.count) + " folders found"
+          + (disk.partial ? " · Partial scan" : "")
+      ).font(.headline)
+      Spacer()
+      Text("\(picked.count) selected · " + dependencySize(picked)).bold().monospacedDigit()
+    }
+    HStack {
+      Button("Select All") { disk.selectedDependencies = Set(disk.dependencies.map(\.id)) }
+        .disabled(disk.busy || disk.dependencies.isEmpty)
+      Button("Deselect All") { disk.selectedDependencies.removeAll() }
+        .disabled(disk.selectedDependencies.isEmpty)
+      Spacer()
+      Button("Move Selected to Mac Trash…") {
+        disk.pendingDependencies = picked
+      }.disabled(disk.busy || disk.selectedDependencies.isEmpty)
+    }
+    .alert(
+      "Move selected node_modules to Mac Trash?",
+      isPresented: Binding(
+        get: { disk.pendingDependencies != nil }, set: { if !$0 { disk.pendingDependencies = nil } }
+      ), presenting: disk.pendingDependencies
+    ) { folders in
+      Button("Cancel", role: .cancel) {}
+      Button("Move to Mac Trash", role: .destructive) {
+        disk.moveSelectedDependencies(folders, model: model)
+      }
+    } message: { folders in
+      Text(
+        "This moves the \(folders.count) selected node_modules folders (\(dependencySize(folders))) and their contents. Their parent projects stay in place."
+      )
+    }
+    if !disk.dependencyReport.isEmpty { Text(disk.dependencyReport).font(.callout) }
+    List(disk.dependencies) { folder in
+      HStack {
+        Toggle(
+          isOn: Binding(
+            get: { disk.selectedDependencies.contains(folder.id) },
+            set: { selected in
+              if selected {
+                disk.selectedDependencies.insert(folder.id)
+              } else {
+                disk.selectedDependencies.remove(folder.id)
+              }
+            })
+        ) { Text("Select " + folder.id.path) }.labelsHidden().toggleStyle(.checkbox)
+        VStack(alignment: .leading) {
+          Text(folder.id.path).lineLimit(2).truncationMode(.middle).help(folder.id.path)
+          Text("Modified " + folder.modified.formatted(date: .abbreviated, time: .omitted))
+            .font(.caption).foregroundStyle(.secondary)
+          if let failure = disk.dependencyFailures[folder.id] {
+            Text(failure).font(.caption).foregroundStyle(.orange)
+          }
+        }
+        Spacer()
+        Text((folder.area.partial ? "≥ " : "") + fmt(folder.area.size)).monospacedDigit()
+        Panel(m: model).reveal(folder.id)
+        Menu {
+          Button("Move to Mac Trash…") { disk.pendingDependencies = [folder] }
+          Button("Move to Smart Bin…") { model.offer(folder.id, fromAnalyzer: true) }
+        } label: {
+          Label("Move folder", systemImage: "trash")
+        }.labelStyle(.iconOnly).menuIndicator(.hidden).disabled(disk.busy)
+      }
+    }
+  }
+}
+
 struct DeepPage: View {
   @ObservedObject var m: Model
   @ObservedObject var scanState: DeepModel
@@ -410,6 +604,13 @@ struct DeepPage: View {
   }
   var visible: [Item] { m.items.filter { $0.level <= scanState.level } }
   var body: some View {
+    if scanState.showingDependencies {
+      DependencyCleanup(model: m, showing: $scanState.showingDependencies)
+    } else {
+      cleanup
+    }
+  }
+  var cleanup: some View {
     VStack(alignment: .leading, spacing: 12) {
       Picker("Mode", selection: $scanState.level) {
         Text("Safe Clean").tag(0)
@@ -433,6 +634,9 @@ struct DeepPage: View {
             ? m.note
             : scanState.task.isEmpty ? "Find removable caches and old logs." : scanState.task)
         Spacer()
+        if scanState.level == 1 && !scanState.active {
+          Button("Old node_modules…") { scanState.showingDependencies = true }
+        }
         if scanState.active {
           Button("Stop") { scanState.cancel.cancel() }
         } else {
